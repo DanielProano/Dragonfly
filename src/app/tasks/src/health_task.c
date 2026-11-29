@@ -22,7 +22,8 @@ void health_task(void) {
         i2c_unlock();
 
         if (have_barometer) {
-            send_telem_barometer(&barometer_data);
+            telem_barometer_payload payload = { .barometer = barometer_data };
+            send_telem_barometer(&payload);
         }
 
         task_delay(HEALTH_POLL_INTERVAL_MS);

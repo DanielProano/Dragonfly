@@ -4,10 +4,8 @@
 #include <stdbool.h>
 
 typedef struct {
-    float quat_w;
-    float quat_x;
-    float quat_y;
-    float quat_z;
+    float roll_deg;
+    float pitch_deg;
     float gyro_roll_dps;
     float gyro_pitch_dps;
     float gyro_yaw_dps;

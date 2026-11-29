@@ -56,9 +56,9 @@ void DMA1_Stream5_IRQHandler(void)      __attribute__ ((weak, alias("Default_Han
 void DMA1_Stream6_IRQHandler(void)      __attribute__ ((weak, alias("Default_Handler")));
 void ADC_IRQHandler(void)               __attribute__ ((weak, alias("Default_Handler")));
 void EXTI9_5_IRQHandler(void)           __attribute__ ((weak, alias("Default_Handler")));
-void TIM1_BRK_IRQHandler(void)          __attribute__ ((weak, alias("Default_Handler")));
-void TIM1_UP_IRQHandler(void)           __attribute__ ((weak, alias("Default_Handler")));
-void TIM1_TRG_COM_IRQHandler(void)      __attribute__ ((weak, alias("Default_Handler")));
+void TIM1_BRK_TIM9_IRQHandler(void)     __attribute__ ((weak, alias("Default_Handler")));
+void TIM1_UP_TIM10_IRQHandler(void)     __attribute__ ((weak, alias("Default_Handler")));
+void TIM1_TRG_COM_TIM11_IRQHandler(void) __attribute__ ((weak, alias("Default_Handler")));
 void TIM1_CC_IRQHandler(void)           __attribute__ ((weak, alias("Default_Handler")));
 void TIM2_IRQHandler(void)              __attribute__ ((weak, alias("Default_Handler")));
 void TIM3_IRQHandler(void)              __attribute__ ((weak, alias("Default_Handler")));
@@ -145,9 +145,9 @@ void (* const vector_table[])(void) = {
     0,                                /* 21 - reserved (CAN1_RX1) */
     0,                                /* 22 - reserved (CAN1_SCE) */
     EXTI9_5_IRQHandler,               /* 23 */
-    TIM1_BRK_IRQHandler,              /* 24 */
-    TIM1_UP_IRQHandler,               /* 25 */
-    TIM1_TRG_COM_IRQHandler,          /* 26 */
+    TIM1_BRK_TIM9_IRQHandler,         /* 24 */
+    TIM1_UP_TIM10_IRQHandler,         /* 25 */
+    TIM1_TRG_COM_TIM11_IRQHandler,    /* 26 */
     TIM1_CC_IRQHandler,               /* 27 */
     TIM2_IRQHandler,                  /* 28 */
     TIM3_IRQHandler,                  /* 29 */

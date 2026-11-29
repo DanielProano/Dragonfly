@@ -2,13 +2,11 @@
 #include "i2c.h"
 #include <stdint.h>
 #include <stddef.h>
+#include <string.h>
 
 /* BNO080/BNO085, SDA/SCA address select pin low -> 0x4A.
    If the address pin is tied high on your breakout, use 0x4B instead. */
 #define BNO08X_I2C_ADDR         0x4AU
-
-#define BNO08X_I2C_WRITE        0U
-#define BNO08X_I2C_READ         1U
 
 #define SHTP_CHANNEL_COMMAND    0U
 #define SHTP_CHANNEL_EXECUTABLE 1U
@@ -36,6 +34,8 @@
 
 #define MPU_REPORT_INTERVAL_US  100000UL /* 100ms, matches health_task's poll rate */
 #define MPU_RX_BUFFER_SIZE      64U
+#define MPU_TX_PAYLOAD_MAX      32U
+#define SHTP_HEADER_SIZE        4U
 
 static uint8_t shtp_sequence_number[SHTP_NUM_CHANNELS];
 
@@ -66,21 +66,21 @@ static void mpu_boot_delay(void) {
 }
 
 static bool shtp_send_packet(uint8_t channel, const uint8_t *payload, uint8_t payload_length) {
-    uint16_t total_length = (uint16_t) payload_length + 4U;
-    bool ok = true;
+    uint8_t packet[SHTP_HEADER_SIZE + MPU_TX_PAYLOAD_MAX];
+    uint16_t total_length = (uint16_t) payload_length + SHTP_HEADER_SIZE;
+    bool ok;
 
-    ok = ok && i2c_start();
-    ok = ok && i2c_send_address(BNO08X_I2C_ADDR, BNO08X_I2C_WRITE);
-    ok = ok && i2c_write_byte((uint8_t) (total_length & 0xFFU));
-    ok = ok && i2c_write_byte((uint8_t) ((total_length >> 8) & 0x7FU));
-    ok = ok && i2c_write_byte(channel);
-    ok = ok && i2c_write_byte(shtp_sequence_number[channel]);
-
-    for (uint8_t i = 0; ok && (i < payload_length); i++) {
-        ok = i2c_write_byte(payload[i]);
+    if (payload_length > MPU_TX_PAYLOAD_MAX) {
+        return false;
     }
 
-    i2c_stop();
+    packet[0] = (uint8_t) (total_length & 0xFFU);
+    packet[1] = (uint8_t) ((total_length >> 8) & 0x7FU);
+    packet[2] = channel;
+    packet[3] = shtp_sequence_number[channel];
+    memcpy(&packet[SHTP_HEADER_SIZE], payload, payload_length);
+
+    ok = i2c_write(BNO08X_I2C_ADDR, packet, total_length);
 
     shtp_sequence_number[channel]++;
 
@@ -88,43 +88,31 @@ static bool shtp_send_packet(uint8_t channel, const uint8_t *payload, uint8_t pa
 }
 
 static bool shtp_receive_packet(uint8_t *channel_out, uint8_t *buffer, uint8_t buffer_size, uint8_t *length_out) {
-    uint8_t header[4];
+    uint8_t packet[SHTP_HEADER_SIZE + MPU_RX_BUFFER_SIZE];
     uint16_t total_length;
     uint8_t payload_length;
-    bool ok = true;
 
-    ok = ok && i2c_start();
-    ok = ok && i2c_send_address(BNO08X_I2C_ADDR, BNO08X_I2C_READ);
-
-    for (uint8_t i = 0; ok && (i < 3U); i++) {
-        ok = i2c_read_byte(true, &header[i]);
-    }
-
-    if (!ok) {
-        i2c_stop();
+    if (!i2c_read(BNO08X_I2C_ADDR, packet, SHTP_HEADER_SIZE)) {
         return false;
     }
 
-    total_length = (uint16_t) header[0] | (((uint16_t) header[1] & 0x7FU) << 8);
-    payload_length = (total_length > 4U) ? (uint8_t) (total_length - 4U) : 0U;
+    total_length = (uint16_t) packet[0] | (((uint16_t) packet[1] & 0x7FU) << 8);
+    payload_length = (total_length > SHTP_HEADER_SIZE) ? (uint8_t) (total_length - SHTP_HEADER_SIZE) : 0U;
+
     if (payload_length > buffer_size) {
         payload_length = buffer_size;
     }
 
-    ok = i2c_read_byte(payload_length > 0U, &header[3]);
-
-    for (uint8_t i = 0; ok && (i < payload_length); i++) {
-        bool ack = (i < (payload_length - 1U));
-        ok = i2c_read_byte(ack, &buffer[i]);
+    if (payload_length > MPU_RX_BUFFER_SIZE) {
+        payload_length = MPU_RX_BUFFER_SIZE;
     }
 
-    i2c_stop();
-
-    if (!ok) {
+    if (!i2c_read(BNO08X_I2C_ADDR, packet, (uint16_t) (SHTP_HEADER_SIZE + payload_length))) {
         return false;
     }
 
-    *channel_out = header[2];
+    memcpy(buffer, &packet[SHTP_HEADER_SIZE], payload_length);
+    *channel_out = packet[2];
     *length_out = payload_length;
     return true;
 }

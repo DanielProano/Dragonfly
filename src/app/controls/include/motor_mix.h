@@ -1,14 +1,18 @@
 #ifndef MOTOR_MIX_H
 #define MOTOR_MIX_H
 
-#include <stdint.h>
-
-#define NUM_MOTORS 4
+typedef enum {
+    MOTOR_FRONT_RIGHT,
+    MOTOR_REAR_RIGHT,
+    MOTOR_REAR_LEFT,
+    MOTOR_FRONT_LEFT,
+    NUM_MOTORS
+} motor_position_t;
 
 typedef struct {
-    uint8_t motors[NUM_MOTORS];
+    float motors[NUM_MOTORS];
 } motor_outputs_t;
 
-motor_outputs_t motor_mix_compute(uint8_t throttle_percent, float roll, float pitch, float yaw);
+motor_outputs_t motor_mix_compute(float throttle, float roll, float pitch, float yaw, float idle);
 
 #endif

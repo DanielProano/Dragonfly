@@ -6,9 +6,6 @@
    If SDO is tied to VDD on your module, use 0x77 instead. */
 #define BMP280_I2C_ADDR       0x76U
 
-#define BMP280_I2C_WRITE      0U
-#define BMP280_I2C_READ       1U
-
 #define BMP280_REG_CALIB_START 0x88U
 #define BMP280_REG_CHIP_ID     0xD0U
 #define BMP280_REG_CONFIG      0xF5U
@@ -42,44 +39,12 @@ static int16_t s16_le(const uint8_t *p) {
     return (int16_t) u16_le(p);
 }
 
-static bool bmp280_write_reg(uint8_t reg, uint8_t value) {
-    bool ok = true;
-
-    ok = ok && i2c_start();
-    ok = ok && i2c_send_address(BMP280_I2C_ADDR, BMP280_I2C_WRITE);
-    ok = ok && i2c_write_byte(reg);
-    ok = ok && i2c_write_byte(value);
-    i2c_stop();
-
-    return ok;
-}
-
-static bool bmp280_read_regs(uint8_t reg, uint8_t *buffer, uint8_t length) {
-    bool ok = true;
-
-    ok = ok && i2c_start();
-    ok = ok && i2c_send_address(BMP280_I2C_ADDR, BMP280_I2C_WRITE);
-    ok = ok && i2c_write_byte(reg);
-
-    ok = ok && i2c_start();
-    ok = ok && i2c_send_address(BMP280_I2C_ADDR, BMP280_I2C_READ);
-
-    for (uint8_t i = 0; ok && (i < length); i++) {
-        bool ack = (i < (length - 1U));
-        ok = i2c_read_byte(ack, &buffer[i]);
-    }
-
-    i2c_stop();
-
-    return ok;
-}
-
 bool barometer_init(void) {
     uint8_t calib_raw[24];
 
     i2c_init();
 
-    if (!bmp280_read_regs(BMP280_REG_CALIB_START, calib_raw, sizeof(calib_raw))) {
+    if (!i2c_read_regs(BMP280_I2C_ADDR, BMP280_REG_CALIB_START, calib_raw, sizeof(calib_raw))) {
         return false;
     }
 
@@ -97,12 +62,12 @@ bool barometer_init(void) {
     calib.dig_P9 = s16_le(&calib_raw[22]);
 
     /* ctrl_meas: temp oversample x1, pressure oversample x4, normal mode */
-    if (!bmp280_write_reg(BMP280_REG_CTRL_MEAS, (0x1U << 5) | (0x3U << 2) | 0x3U)) {
+    if (!i2c_write_reg(BMP280_I2C_ADDR, BMP280_REG_CTRL_MEAS, (0x1U << 5) | (0x3U << 2) | 0x3U)) {
         return false;
     }
 
     /* config: standby 0.5ms, IIR filter x4 */
-    return bmp280_write_reg(BMP280_REG_CONFIG, (0x0U << 5) | (0x2U << 2));
+    return i2c_write_reg(BMP280_I2C_ADDR, BMP280_REG_CONFIG, (0x0U << 5) | (0x2U << 2));
 }
 
 bool barometer_poll(barometer *out) {
@@ -112,7 +77,7 @@ bool barometer_poll(barometer *out) {
     int32_t adc_P;
     int32_t adc_T;
 
-    if (!bmp280_read_regs(BMP280_REG_PRESS_MSB, raw, sizeof(raw))) {
+    if (!i2c_read_regs(BMP280_I2C_ADDR, BMP280_REG_PRESS_MSB, raw, sizeof(raw))) {
         return false;
     }
 

@@ -1,61 +1,78 @@
 #include "imu_task.h"
-#include "mpu.h"
 #include "imu_interrupt.h"
-#include "msg_tx.h"
 #include "scheduler.h"
+#include "mutex.h"
+#include "semaphore.h"
 #include "i2c.h"
 
-/* Telemetry to the ground station is capped independent of how often the
-   sensor itself wakes this task, so raising the sensor's report rate for
-   a future control loop doesn't also flood the link. */
-#define IMU_TELEM_INTERVAL_MS 100U
+#define IMU_GYRO_CALIBRATION_SAMPLES 500U
 
 static bool imu_ready;
-static uint32_t imu_last_telem_tick;
+static uint8_t imu_who_am_i;
+static uint32_t imu_sample_count;
+static mpu6050_sample imu_latest;
+static Mutex imu_mutex;
+static Semaphore imu_new_sample;
 
 void imu_init(void) {
+    bool found;
+
+    mutex_init(&imu_mutex);
+    semaphore_init(&imu_new_sample, 1);
     imu_interrupt_init();
-    imu_ready = mpu_init();
-    imu_last_telem_tick = 0;
+
+    imu_who_am_i = 0;
+    imu_sample_count = 0;
+
+    found = mpu6050_init();
+    mpu6050_read_who_am_i(&imu_who_am_i);
+
+    imu_ready = found && mpu6050_calibrate_gyro(IMU_GYRO_CALIBRATION_SAMPLES);
 }
 
 void imu_task(void) {
     for (;;) {
+        mpu6050_sample sample;
+        bool ok;
+
         imu_interrupt_wait();
 
-        if (imu_ready) {
-            float ax, ay, az, gx, gy, gz, mx, my, mz;
-            bool have_accel, have_gyro, have_magnitude;
-
-            i2c_lock();
-            mpu_poll();
-            i2c_unlock();
-
-            have_accel = mpu_get_acceleration(&ax, &ay, &az);
-            have_gyro = mpu_get_gyro(&gx, &gy, &gz);
-            have_magnitude = mpu_get_magnitude(&mx, &my, &mz);
-
-            if (have_accel && have_gyro && have_magnitude) {
-                uint32_t now = scheduler_get_tick_count();
-
-                if ((now - imu_last_telem_tick) >= IMU_TELEM_INTERVAL_MS) {
-                    imu imu_data;
-
-                    imu_data.timestamp = now;
-                    imu_data.acceleration.x = ax;
-                    imu_data.acceleration.y = ay;
-                    imu_data.acceleration.z = az;
-                    imu_data.gyro.x = gx;
-                    imu_data.gyro.y = gy;
-                    imu_data.gyro.z = gz;
-                    imu_data.magnitude.x = mx;
-                    imu_data.magnitude.y = my;
-                    imu_data.magnitude.z = mz;
-
-                    send_telem_imu(&imu_data);
-                    imu_last_telem_tick = now;
-                }
-            }
+        if (!imu_ready) {
+            continue;
         }
+
+        i2c_lock();
+        ok = mpu6050_read(&sample);
+        i2c_unlock();
+
+        if (!ok) {
+            continue;
+        }
+
+        mutex_lock(&imu_mutex);
+        imu_latest = sample;
+        imu_sample_count++;
+        mutex_unlock(&imu_mutex);
+
+        semaphore_signal(&imu_new_sample);
     }
+}
+
+uint8_t imu_get_who_am_i(void) {
+    return imu_who_am_i;
+}
+
+bool imu_get_latest(mpu6050_sample *out, uint32_t *sample_count) {
+    mutex_lock(&imu_mutex);
+    *out = imu_latest;
+    *sample_count = imu_sample_count;
+    mutex_unlock(&imu_mutex);
+
+    return imu_ready;
+}
+
+bool imu_wait_sample(mpu6050_sample *out, uint32_t *sample_count) {
+    semaphore_wait(&imu_new_sample);
+
+    return imu_get_latest(out, sample_count);
 }

@@ -4,7 +4,6 @@
 #include "mutex.h"
 #include "protocol.h"
 #include "protocol_codec.h"
-#include "crc.h"
 #include "uart.h"
 #include "macros.h"
 
@@ -13,12 +12,10 @@ static uint8_t comms_sequence;
 static bool g_initialized = false;
 
 #define COMMS_UART_ID           UART_2
-#define COMMS_BAUD              230400U
-#define COMMS_FRAME_TIMEOUT_MS  50U
 
 void comms_init(void) {
-    compute_crc16_table();
-    uart_init(COMMS_UART_ID, COMMS_BAUD);
+    protocol_frame_init();
+    uart_init(COMMS_UART_ID);
     mutex_init(&comms_tx_mutex);
     comms_sequence = 0;
     g_initialized = true;
@@ -54,7 +51,7 @@ bool comms_send(uint8_t msg_id, const void *payload, uint8_t payload_len) {
     int encoded_len = protocol_frame_encode(buffer, sizeof(buffer), &comms_frame);
 
     if (encoded_len > 0) {
-        uart_send_bytes(COMMS_UART_ID, buffer, (uint32_t) encoded_len);
+        uart_write(COMMS_UART_ID, buffer, (uint32_t) encoded_len);
     }
 
     if (mutex_unlock(&comms_tx_mutex) != MUTEX_OK) {
@@ -72,17 +69,13 @@ bool comms_receive(frame *out_frame) {
     }
 
     uint8_t buffer[sizeof(frame)];
-    uint8_t start_byte = uart_receive_byte(COMMS_UART_ID);
+    uart_read(COMMS_UART_ID, &buffer[0], 1);
 
-    if (start_byte != PROTOCOL_START_BYTE) {
+    if (buffer[0] != PROTOCOL_START_BYTE) {
         return false;
     }
 
-    buffer[0] = start_byte;
-
-    if (!uart_receive_bytes_timeout(COMMS_UART_ID, &buffer[1], TOTAL_HEADER_BYTE_SIZE - 1, COMMS_FRAME_TIMEOUT_MS)) {
-        return false;
-    }
+    uart_read(COMMS_UART_ID, &buffer[1], TOTAL_HEADER_BYTE_SIZE - 1);
 
     uint8_t payload_len = buffer[TOTAL_HEADER_BYTE_SIZE - 1];
 
@@ -92,9 +85,7 @@ bool comms_receive(frame *out_frame) {
 
     uint32_t remaining = (uint32_t) payload_len + sizeof(out_frame->crc);
 
-    if (!uart_receive_bytes_timeout(COMMS_UART_ID, &buffer[TOTAL_HEADER_BYTE_SIZE], remaining, COMMS_FRAME_TIMEOUT_MS)) {
-        return false;
-    }
+    uart_read(COMMS_UART_ID, &buffer[TOTAL_HEADER_BYTE_SIZE], remaining);
 
     return protocol_frame_decode(out_frame, buffer, TOTAL_HEADER_BYTE_SIZE + remaining) >= 0;
 }

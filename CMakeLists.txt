@@ -12,6 +12,53 @@ set(FIREFLY_DIR ${CMAKE_SOURCE_DIR}/firefly)
 
 add_subdirectory(firefly)
 
+set(CUBEMX_DIR ${CMAKE_SOURCE_DIR}/vendor/cubemx)
+
+file(GLOB CUBEMX_DRIVER_SOURCES CONFIGURE_DEPENDS
+    ${CUBEMX_DIR}/Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal*.c
+    ${CUBEMX_DIR}/Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_ll_*.c
+)
+
+add_library(cubemx OBJECT
+    ${CUBEMX_DRIVER_SOURCES}
+    ${CUBEMX_DIR}/Core/Src/main.c
+    ${CUBEMX_DIR}/Core/Src/gpio.c
+    ${CUBEMX_DIR}/Core/Src/dma.c
+    ${CUBEMX_DIR}/Core/Src/i2c.c
+    ${CUBEMX_DIR}/Core/Src/tim.c
+    ${CUBEMX_DIR}/Core/Src/usart.c
+    ${CUBEMX_DIR}/Core/Src/stm32f4xx_it.c
+    ${CUBEMX_DIR}/Core/Src/stm32f4xx_hal_msp.c
+    ${CUBEMX_DIR}/Core/Src/stm32f4xx_hal_timebase_tim.c
+    ${CUBEMX_DIR}/Core/Src/system_stm32f4xx.c
+)
+
+set_source_files_properties(${CUBEMX_DIR}/Core/Src/main.c PROPERTIES
+    COMPILE_DEFINITIONS main=cubemx_main
+)
+
+set_source_files_properties(${CUBEMX_DIR}/Core/Src/stm32f4xx_it.c PROPERTIES
+    COMPILE_DEFINITIONS "NMI_Handler=cubemx_NMI_Handler;HardFault_Handler=cubemx_HardFault_Handler;MemManage_Handler=cubemx_MemManage_Handler;BusFault_Handler=cubemx_BusFault_Handler;UsageFault_Handler=cubemx_UsageFault_Handler;SVC_Handler=cubemx_SVC_Handler;DebugMon_Handler=cubemx_DebugMon_Handler;PendSV_Handler=cubemx_PendSV_Handler;SysTick_Handler=cubemx_SysTick_Handler"
+)
+
+target_compile_definitions(cubemx PUBLIC
+    USE_FULL_LL_DRIVER
+    USE_HAL_DRIVER
+    STM32F401xC
+)
+
+target_include_directories(cubemx SYSTEM PUBLIC
+    ${CUBEMX_DIR}/Drivers/STM32F4xx_HAL_Driver/Inc
+    ${CUBEMX_DIR}/Drivers/CMSIS/Device/ST/STM32F4xx/Include
+    ${CUBEMX_DIR}/Drivers/CMSIS/Include
+    ${CUBEMX_DIR}/Core/Inc
+    ${CUBEMX_DIR}
+)
+
+target_include_directories(cubemx PRIVATE
+    ${CUBEMX_DIR}/Core/Inc
+)
+
 file(GLOB_RECURSE DRAGONFLY_SOURCES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/*.c)
 
 add_executable(dragonfly 
@@ -39,6 +86,7 @@ target_include_directories(dragonfly PRIVATE
 )
 
 target_link_libraries(dragonfly
+    cubemx
     hal_stm32f401
     kernel
     port_cortex_m4

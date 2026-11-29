@@ -6,8 +6,6 @@
 #include <string.h>
 
 #define CRSF_UART_ID                        UART_1
-#define CRSF_BAUD                           420000U
-#define CRSF_FRAME_TIMEOUT_MS               50U
 
 #define CRSF_SYNC_BYTE                      0xC8U
 #define CRSF_MAX_FRAME_SIZE                 64U
@@ -89,31 +87,28 @@ void crsf_init(void) {
     mutex_init(&crsf_mutex);
     crsf_last_update_ticks = 0;
 
-    uart_init(CRSF_UART_ID, CRSF_BAUD);
+    uart_init(CRSF_UART_ID);
 }
 
 void crsf_task(void) {
     uint8_t buffer[CRSF_MAX_FRAME_SIZE];
 
     for (;;) {
-        uint8_t sync_byte = uart_receive_byte(CRSF_UART_ID);
+        uint8_t sync_byte;
+        uart_read(CRSF_UART_ID, &sync_byte, 1);
 
         if (sync_byte != CRSF_SYNC_BYTE) {
             continue;
         }
 
         uint8_t frame_len;
-        if (!uart_receive_byte_timeout(CRSF_UART_ID, &frame_len, CRSF_FRAME_TIMEOUT_MS)) {
-            continue;
-        }
+        uart_read(CRSF_UART_ID, &frame_len, 1);
 
         if (frame_len < 2 || frame_len > CRSF_MAX_FRAME_SIZE - 2) {
             continue;
         }
 
-        if (!uart_receive_bytes_timeout(CRSF_UART_ID, buffer, frame_len, CRSF_FRAME_TIMEOUT_MS)) {
-            continue;
-        }
+        uart_read(CRSF_UART_ID, buffer, frame_len);
 
         uint8_t type = buffer[0];
         uint8_t received_crc = buffer[frame_len - 1];
