@@ -1,5 +1,7 @@
 #include "mpu.h"
 #include "i2c.h"
+#include "imu_interrupt.h"
+#include "scheduler.h"
 
 #define MPU_I2C_ADDR            0x68U
 
@@ -9,7 +11,6 @@
 #define MPU_REG_ACCEL_CONFIG    0x1CU
 #define MPU_REG_INT_PIN_CFG     0x37U
 #define MPU_REG_INT_ENABLE      0x38U
-#define MPU_REG_INT_STATUS      0x3AU
 #define MPU_REG_ACCEL_XOUT_H    0x3BU
 #define MPU_REG_SIGNAL_PATH_RST 0x68U
 #define MPU_REG_PWR_MGMT_1      0x6BU
@@ -23,7 +24,6 @@
 #define MPU_ACCEL_FS_8G         0x10U
 #define MPU_INT_ACTIVE_LOW      0x80U
 #define MPU_INT_DATA_RDY_EN     0x01U
-#define MPU_INT_DATA_RDY        0x01U
 
 #define MPU_SAMPLE_RATE_DIV     3U
 
@@ -33,52 +33,13 @@
 #define MPU_TEMP_OFFSET_C       36.53f
 
 #define MPU_BURST_LENGTH        14U
-#define MPU_DATA_READY_POLLS    10000U
-#define MPU_RESET_DELAY_LOOPS   4000000U
+#define MPU_RESET_DELAY_MS      100U
 #define MPU_CALIBRATION_MAX_ERRORS 50U
 
 static float gyro_bias_dps[3];
 
-static void mpu_delay(void) {
-    for (volatile uint32_t i = 0; i < MPU_RESET_DELAY_LOOPS; i++) {
-    }
-}
-
 static int16_t s16_be(const uint8_t *p) {
     return (int16_t) (((uint16_t) p[0] << 8) | p[1]);
-}
-
-static bool mpu_wait_data_ready(void) {
-    uint8_t status;
-
-    for (uint32_t i = 0; i < MPU_DATA_READY_POLLS; i++) {
-        if (!i2c_read_regs(MPU_I2C_ADDR, MPU_REG_INT_STATUS, &status, 1U)) {
-            return false;
-        }
-
-        if (status & MPU_INT_DATA_RDY) {
-            return true;
-        }
-    }
-
-    return false;
-}
-
-static bool mpu_read_raw(int16_t accel[3], int16_t *temperature, int16_t gyro[3]) {
-    uint8_t raw[MPU_BURST_LENGTH];
-
-    if (!i2c_read_regs(MPU_I2C_ADDR, MPU_REG_ACCEL_XOUT_H, raw, sizeof(raw))) {
-        return false;
-    }
-
-    for (uint8_t axis = 0; axis < 3U; axis++) {
-        accel[axis] = s16_be(&raw[axis * 2U]);
-        gyro[axis] = s16_be(&raw[8U + axis * 2U]);
-    }
-
-    *temperature = s16_be(&raw[6]);
-
-    return true;
 }
 
 bool mpu_read_who_am_i(uint8_t *id) {
@@ -87,22 +48,17 @@ bool mpu_read_who_am_i(uint8_t *id) {
 
 bool mpu_init(void) {
     bool ok = true;
-    uint8_t id;
 
     for (uint8_t axis = 0; axis < 3U; axis++) {
         gyro_bias_dps[axis] = 0.0f;
     }
 
-    mpu_delay();
-
-    if (!mpu_read_who_am_i(&id)) {
-        return false;
-    }
+    task_delay(MPU_RESET_DELAY_MS);
 
     ok = ok && i2c_write_reg(MPU_I2C_ADDR, MPU_REG_PWR_MGMT_1, MPU_PWR_RESET);
-    mpu_delay();
+    task_delay(MPU_RESET_DELAY_MS);
     ok = ok && i2c_write_reg(MPU_I2C_ADDR, MPU_REG_SIGNAL_PATH_RST, MPU_SIGNAL_PATH_RST_ALL);
-    mpu_delay();
+    task_delay(MPU_RESET_DELAY_MS);
 
     ok = ok && i2c_write_reg(MPU_I2C_ADDR, MPU_REG_PWR_MGMT_1, MPU_PWR_CLK_PLL_GYRO_X);
     ok = ok && i2c_write_reg(MPU_I2C_ADDR, MPU_REG_CONFIG, MPU_DLPF_98HZ);
@@ -117,9 +73,7 @@ bool mpu_init(void) {
 
 bool mpu_calibrate_gyro(uint16_t sample_count) {
     float sum[3] = {0.0f, 0.0f, 0.0f};
-    int16_t accel[3];
-    int16_t gyro[3];
-    int16_t temperature;
+    mpu_sample sample;
 
     if (sample_count == 0U) {
         return false;
@@ -129,7 +83,9 @@ bool mpu_calibrate_gyro(uint16_t sample_count) {
     uint16_t errors = 0;
 
     while (collected < sample_count) {
-        if (!mpu_wait_data_ready() || !mpu_read_raw(accel, &temperature, gyro)) {
+        imu_interrupt_wait();
+
+        if (!mpu_read(&sample)) {
             errors++;
             if (errors > MPU_CALIBRATION_MAX_ERRORS) {
                 return false;
@@ -138,7 +94,7 @@ bool mpu_calibrate_gyro(uint16_t sample_count) {
         }
 
         for (uint8_t axis = 0; axis < 3U; axis++) {
-            sum[axis] += (float) gyro[axis] / MPU_GYRO_LSB_PER_DPS;
+            sum[axis] += sample.gyro_dps[axis];
         }
         collected++;
     }
@@ -151,20 +107,18 @@ bool mpu_calibrate_gyro(uint16_t sample_count) {
 }
 
 bool mpu_read(mpu_sample *out) {
-    int16_t accel[3];
-    int16_t gyro[3];
-    int16_t temperature;
+    uint8_t raw[MPU_BURST_LENGTH];
 
-    if (!mpu_read_raw(accel, &temperature, gyro)) {
+    if (!i2c_read_regs(MPU_I2C_ADDR, MPU_REG_ACCEL_XOUT_H, raw, sizeof(raw))) {
         return false;
     }
 
     for (uint8_t axis = 0; axis < 3U; axis++) {
-        out->accel_g[axis] = (float) accel[axis] / MPU_ACCEL_LSB_PER_G;
-        out->gyro_dps[axis] = (float) gyro[axis] / MPU_GYRO_LSB_PER_DPS - gyro_bias_dps[axis];
+        out->accel_g[axis] = (float) s16_be(&raw[axis * 2U]) / MPU_ACCEL_LSB_PER_G;
+        out->gyro_dps[axis] = (float) s16_be(&raw[8U + axis * 2U]) / MPU_GYRO_LSB_PER_DPS - gyro_bias_dps[axis];
     }
 
-    out->temperature_c = (float) temperature / MPU_TEMP_LSB_PER_C + MPU_TEMP_OFFSET_C;
+    out->temperature_c = (float) s16_be(&raw[6]) / MPU_TEMP_LSB_PER_C + MPU_TEMP_OFFSET_C;
 
     return true;
 }

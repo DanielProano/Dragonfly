@@ -34,17 +34,10 @@ void imu_task(void) {
 
     for (;;) {
         mpu_sample sample;
-        bool ok;
 
         imu_interrupt_wait();
 
-        if (!imu_ready) {
-            continue;
-        }
-
-        ok = mpu_read(&sample);
-
-        if (!ok) {
+        if (!imu_ready || !mpu_read(&sample)) {
             continue;
         }
 
