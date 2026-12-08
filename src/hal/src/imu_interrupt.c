@@ -2,8 +2,7 @@
 #include "semaphore.h"
 #include "stm32f4xx_hal.h"
 
-/* BNO08x INT pin -> PA0. Sensor drives it push-pull, active low, to
-   signal a new report is ready to be read over I2C. */
+// The MPU6050 uses an INT interrupt that is configured to active low
 
 static Semaphore imu_data_ready;
 
@@ -15,6 +14,8 @@ void imu_interrupt_wait(void) {
     semaphore_wait(&imu_data_ready);
 }
 
+// the MPU will drive INT low, signaling new data 
+// is ready & triggering an EXTI callback
 void HAL_GPIO_EXTI_Callback(uint16_t pin) {
     if (pin == GPIO_PIN_0) {
         semaphore_signal(&imu_data_ready);

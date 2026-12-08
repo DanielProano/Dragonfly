@@ -1,294 +1,170 @@
 #include "mpu.h"
 #include "i2c.h"
-#include <stdint.h>
-#include <stddef.h>
-#include <string.h>
 
-/* BNO080/BNO085, SDA/SCA address select pin low -> 0x4A.
-   If the address pin is tied high on your breakout, use 0x4B instead. */
-#define BNO08X_I2C_ADDR         0x4AU
+#define MPU_I2C_ADDR            0x68U
 
-#define SHTP_CHANNEL_COMMAND    0U
-#define SHTP_CHANNEL_EXECUTABLE 1U
-#define SHTP_CHANNEL_CONTROL    2U
-#define SHTP_CHANNEL_REPORTS    3U
-#define SHTP_NUM_CHANNELS       6U
+#define MPU_REG_SMPLRT_DIV      0x19U
+#define MPU_REG_CONFIG          0x1AU
+#define MPU_REG_GYRO_CONFIG     0x1BU
+#define MPU_REG_ACCEL_CONFIG    0x1CU
+#define MPU_REG_INT_PIN_CFG     0x37U
+#define MPU_REG_INT_ENABLE      0x38U
+#define MPU_REG_INT_STATUS      0x3AU
+#define MPU_REG_ACCEL_XOUT_H    0x3BU
+#define MPU_REG_SIGNAL_PATH_RST 0x68U
+#define MPU_REG_PWR_MGMT_1      0x6BU
+#define MPU_REG_WHO_AM_I        0x75U
 
-#define SHTP_REPORT_SET_FEATURE_COMMAND 0xFDU
-#define SHTP_REPORT_BASE_TIMESTAMP      0xFBU
+#define MPU_PWR_RESET           0x80U
+#define MPU_PWR_CLK_PLL_GYRO_X  0x01U
+#define MPU_SIGNAL_PATH_RST_ALL 0x07U
+#define MPU_DLPF_98HZ           0x02U
+#define MPU_GYRO_FS_2000DPS     0x18U
+#define MPU_ACCEL_FS_8G         0x10U
+#define MPU_INT_ACTIVE_LOW      0x80U
+#define MPU_INT_DATA_RDY_EN     0x01U
+#define MPU_INT_DATA_RDY        0x01U
 
-#define SENSOR_REPORTID_ACCELEROMETER   0x01U
-#define SENSOR_REPORTID_GYROSCOPE       0x02U
-#define SENSOR_REPORTID_MAGNETIC_FIELD  0x03U
-#define SENSOR_REPORTID_ROTATION_VECTOR 0x05U
+#define MPU_SAMPLE_RATE_DIV     3U
 
-#define SENSOR_REPORT_LENGTH            10U
-#define ROTATION_VECTOR_REPORT_LENGTH   14U
+#define MPU_GYRO_LSB_PER_DPS    16.4f
+#define MPU_ACCEL_LSB_PER_G     4096.0f
+#define MPU_TEMP_LSB_PER_C      340.0f
+#define MPU_TEMP_OFFSET_C       36.53f
 
-/* Q-point (fixed point fraction bits) for each report type, per the
-   SH-2 reference manual's default sensor metadata. */
-#define ACCEL_Q_POINT  8U
-#define GYRO_Q_POINT   9U
-#define MAG_Q_POINT    4U
-#define QUAT_Q_POINT   14U
+#define MPU_BURST_LENGTH        14U
+#define MPU_DATA_READY_POLLS    10000U
+#define MPU_RESET_DELAY_LOOPS   4000000U
+#define MPU_CALIBRATION_MAX_ERRORS 50U
 
-#define MPU_REPORT_INTERVAL_US  100000UL /* 100ms, matches health_task's poll rate */
-#define MPU_RX_BUFFER_SIZE      64U
-#define MPU_TX_PAYLOAD_MAX      32U
-#define SHTP_HEADER_SIZE        4U
+static float gyro_bias_dps[3];
 
-static uint8_t shtp_sequence_number[SHTP_NUM_CHANNELS];
-
-static float accel[3];
-static float gyro[3];
-static float magnitude[3];
-static float quaternion[4];
-
-static bool accel_ready;
-static bool gyro_ready;
-static bool magnitude_ready;
-static bool quaternion_ready;
-
-static float q_to_float(int16_t fixed, uint8_t q_point) {
-    return (float) fixed / (float) (1U << q_point);
-}
-
-static int16_t read_i16_le(const uint8_t *buffer) {
-    return (int16_t) ((uint16_t) buffer[0] | ((uint16_t) buffer[1] << 8));
-}
-
-static void mpu_boot_delay(void) {
-    /* Busy-wait so the sensor's power-on boot (~100-200ms) completes
-       before the first I2C transaction. Runs before the scheduler
-       starts, so task_delay() is not available here. */
-    for (volatile uint32_t i = 0; i < 4000000U; i++) {
+static void mpu_delay(void) {
+    for (volatile uint32_t i = 0; i < MPU_RESET_DELAY_LOOPS; i++) {
     }
 }
 
-static bool shtp_send_packet(uint8_t channel, const uint8_t *payload, uint8_t payload_length) {
-    uint8_t packet[SHTP_HEADER_SIZE + MPU_TX_PAYLOAD_MAX];
-    uint16_t total_length = (uint16_t) payload_length + SHTP_HEADER_SIZE;
-    bool ok;
+static int16_t s16_be(const uint8_t *p) {
+    return (int16_t) (((uint16_t) p[0] << 8) | p[1]);
+}
 
-    if (payload_length > MPU_TX_PAYLOAD_MAX) {
+static bool mpu_wait_data_ready(void) {
+    uint8_t status;
+
+    for (uint32_t i = 0; i < MPU_DATA_READY_POLLS; i++) {
+        if (!i2c_read_regs(MPU_I2C_ADDR, MPU_REG_INT_STATUS, &status, 1U)) {
+            return false;
+        }
+
+        if (status & MPU_INT_DATA_RDY) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+static bool mpu_read_raw(int16_t accel[3], int16_t *temperature, int16_t gyro[3]) {
+    uint8_t raw[MPU_BURST_LENGTH];
+
+    if (!i2c_read_regs(MPU_I2C_ADDR, MPU_REG_ACCEL_XOUT_H, raw, sizeof(raw))) {
         return false;
     }
 
-    packet[0] = (uint8_t) (total_length & 0xFFU);
-    packet[1] = (uint8_t) ((total_length >> 8) & 0x7FU);
-    packet[2] = channel;
-    packet[3] = shtp_sequence_number[channel];
-    memcpy(&packet[SHTP_HEADER_SIZE], payload, payload_length);
-
-    ok = i2c_write(BNO08X_I2C_ADDR, packet, total_length);
-
-    shtp_sequence_number[channel]++;
-
-    return ok;
-}
-
-static bool shtp_receive_packet(uint8_t *channel_out, uint8_t *buffer, uint8_t buffer_size, uint8_t *length_out) {
-    uint8_t packet[SHTP_HEADER_SIZE + MPU_RX_BUFFER_SIZE];
-    uint16_t total_length;
-    uint8_t payload_length;
-
-    if (!i2c_read(BNO08X_I2C_ADDR, packet, SHTP_HEADER_SIZE)) {
-        return false;
+    for (uint8_t axis = 0; axis < 3U; axis++) {
+        accel[axis] = s16_be(&raw[axis * 2U]);
+        gyro[axis] = s16_be(&raw[8U + axis * 2U]);
     }
 
-    total_length = (uint16_t) packet[0] | (((uint16_t) packet[1] & 0x7FU) << 8);
-    payload_length = (total_length > SHTP_HEADER_SIZE) ? (uint8_t) (total_length - SHTP_HEADER_SIZE) : 0U;
+    *temperature = s16_be(&raw[6]);
 
-    if (payload_length > buffer_size) {
-        payload_length = buffer_size;
-    }
-
-    if (payload_length > MPU_RX_BUFFER_SIZE) {
-        payload_length = MPU_RX_BUFFER_SIZE;
-    }
-
-    if (!i2c_read(BNO08X_I2C_ADDR, packet, (uint16_t) (SHTP_HEADER_SIZE + payload_length))) {
-        return false;
-    }
-
-    memcpy(buffer, &packet[SHTP_HEADER_SIZE], payload_length);
-    *channel_out = packet[2];
-    *length_out = payload_length;
     return true;
 }
 
-static bool enable_feature(uint8_t feature_report_id) {
-    uint8_t payload[17] = { 0 };
-
-    payload[0] = SHTP_REPORT_SET_FEATURE_COMMAND;
-    payload[1] = feature_report_id;
-    payload[5] = (uint8_t) (MPU_REPORT_INTERVAL_US & 0xFFU);
-    payload[6] = (uint8_t) ((MPU_REPORT_INTERVAL_US >> 8) & 0xFFU);
-    payload[7] = (uint8_t) ((MPU_REPORT_INTERVAL_US >> 16) & 0xFFU);
-    payload[8] = (uint8_t) ((MPU_REPORT_INTERVAL_US >> 24) & 0xFFU);
-
-    return shtp_send_packet(SHTP_CHANNEL_CONTROL, payload, sizeof(payload));
-}
-
-static void parse_input_reports(const uint8_t *buffer, uint8_t length) {
-    uint8_t offset = 0;
-
-    while (offset < length) {
-        uint8_t report_id = buffer[offset];
-
-        if (report_id == SHTP_REPORT_BASE_TIMESTAMP) {
-            offset += 5U;
-            continue;
-        }
-
-        if (report_id == SENSOR_REPORTID_ROTATION_VECTOR) {
-            if ((offset + ROTATION_VECTOR_REPORT_LENGTH) > length) {
-                break;
-            }
-
-            quaternion[1] = q_to_float(read_i16_le(&buffer[offset + 4]), QUAT_Q_POINT);
-            quaternion[2] = q_to_float(read_i16_le(&buffer[offset + 6]), QUAT_Q_POINT);
-            quaternion[3] = q_to_float(read_i16_le(&buffer[offset + 8]), QUAT_Q_POINT);
-            quaternion[0] = q_to_float(read_i16_le(&buffer[offset + 10]), QUAT_Q_POINT);
-            quaternion_ready = true;
-
-            offset += ROTATION_VECTOR_REPORT_LENGTH;
-            continue;
-        }
-
-        if ((report_id == SENSOR_REPORTID_ACCELEROMETER) ||
-            (report_id == SENSOR_REPORTID_GYROSCOPE) ||
-            (report_id == SENSOR_REPORTID_MAGNETIC_FIELD)) {
-            float x, y, z;
-
-            if ((offset + SENSOR_REPORT_LENGTH) > length) {
-                break;
-            }
-
-            switch (report_id) {
-                case SENSOR_REPORTID_ACCELEROMETER:
-                    x = q_to_float(read_i16_le(&buffer[offset + 4]), ACCEL_Q_POINT);
-                    y = q_to_float(read_i16_le(&buffer[offset + 6]), ACCEL_Q_POINT);
-                    z = q_to_float(read_i16_le(&buffer[offset + 8]), ACCEL_Q_POINT);
-                    accel[0] = x;
-                    accel[1] = y;
-                    accel[2] = z;
-                    accel_ready = true;
-                    break;
-                case SENSOR_REPORTID_GYROSCOPE:
-                    x = q_to_float(read_i16_le(&buffer[offset + 4]), GYRO_Q_POINT);
-                    y = q_to_float(read_i16_le(&buffer[offset + 6]), GYRO_Q_POINT);
-                    z = q_to_float(read_i16_le(&buffer[offset + 8]), GYRO_Q_POINT);
-                    gyro[0] = x;
-                    gyro[1] = y;
-                    gyro[2] = z;
-                    gyro_ready = true;
-                    break;
-                default:
-                    x = q_to_float(read_i16_le(&buffer[offset + 4]), MAG_Q_POINT);
-                    y = q_to_float(read_i16_le(&buffer[offset + 6]), MAG_Q_POINT);
-                    z = q_to_float(read_i16_le(&buffer[offset + 8]), MAG_Q_POINT);
-                    magnitude[0] = x;
-                    magnitude[1] = y;
-                    magnitude[2] = z;
-                    magnitude_ready = true;
-                    break;
-            }
-
-            offset += SENSOR_REPORT_LENGTH;
-            continue;
-        }
-
-        /* Unrecognized report: its length can't be determined safely,
-           so the rest of this packet is discarded. */
-        break;
-    }
+bool mpu_read_who_am_i(uint8_t *id) {
+    return i2c_read_regs(MPU_I2C_ADDR, MPU_REG_WHO_AM_I, id, 1U);
 }
 
 bool mpu_init(void) {
-    uint8_t channel;
-    uint8_t buffer[MPU_RX_BUFFER_SIZE];
-    uint8_t length;
     bool ok = true;
+    uint8_t id;
 
-    i2c_init();
-    mpu_boot_delay();
-
-    for (uint8_t ch = 0; ch < SHTP_NUM_CHANNELS; ch++) {
-        shtp_sequence_number[ch] = 0;
+    for (uint8_t axis = 0; axis < 3U; axis++) {
+        gyro_bias_dps[axis] = 0.0f;
     }
 
-    /* Drain the advertisement/reset packets the sensor sends unsolicited
-       on power-up so the first Set Feature command lands cleanly. */
-    for (uint8_t i = 0; i < 4U; i++) {
-        shtp_receive_packet(&channel, buffer, sizeof(buffer), &length);
+    mpu_delay();
+
+    if (!mpu_read_who_am_i(&id)) {
+        return false;
     }
 
-    ok = ok && enable_feature(SENSOR_REPORTID_ACCELEROMETER);
-    ok = ok && enable_feature(SENSOR_REPORTID_GYROSCOPE);
-    ok = ok && enable_feature(SENSOR_REPORTID_MAGNETIC_FIELD);
-    ok = ok && enable_feature(SENSOR_REPORTID_ROTATION_VECTOR);
+    ok = ok && i2c_write_reg(MPU_I2C_ADDR, MPU_REG_PWR_MGMT_1, MPU_PWR_RESET);
+    mpu_delay();
+    ok = ok && i2c_write_reg(MPU_I2C_ADDR, MPU_REG_SIGNAL_PATH_RST, MPU_SIGNAL_PATH_RST_ALL);
+    mpu_delay();
+
+    ok = ok && i2c_write_reg(MPU_I2C_ADDR, MPU_REG_PWR_MGMT_1, MPU_PWR_CLK_PLL_GYRO_X);
+    ok = ok && i2c_write_reg(MPU_I2C_ADDR, MPU_REG_CONFIG, MPU_DLPF_98HZ);
+    ok = ok && i2c_write_reg(MPU_I2C_ADDR, MPU_REG_SMPLRT_DIV, MPU_SAMPLE_RATE_DIV);
+    ok = ok && i2c_write_reg(MPU_I2C_ADDR, MPU_REG_GYRO_CONFIG, MPU_GYRO_FS_2000DPS);
+    ok = ok && i2c_write_reg(MPU_I2C_ADDR, MPU_REG_ACCEL_CONFIG, MPU_ACCEL_FS_8G);
+    ok = ok && i2c_write_reg(MPU_I2C_ADDR, MPU_REG_INT_PIN_CFG, MPU_INT_ACTIVE_LOW);
+    ok = ok && i2c_write_reg(MPU_I2C_ADDR, MPU_REG_INT_ENABLE, MPU_INT_DATA_RDY_EN);
 
     return ok;
 }
 
-void mpu_poll(void) {
-    uint8_t channel;
-    uint8_t buffer[MPU_RX_BUFFER_SIZE];
-    uint8_t length;
+bool mpu_calibrate_gyro(uint16_t sample_count) {
+    float sum[3] = {0.0f, 0.0f, 0.0f};
+    int16_t accel[3];
+    int16_t gyro[3];
+    int16_t temperature;
 
-    if (!shtp_receive_packet(&channel, buffer, sizeof(buffer), &length)) {
-        return;
-    }
-
-    if ((channel != SHTP_CHANNEL_REPORTS) || (length == 0U)) {
-        return;
-    }
-
-    parse_input_reports(buffer, length);
-}
-
-bool mpu_get_quaternion(float *w, float *x, float *y, float *z) {
-    if (!quaternion_ready) {
+    if (sample_count == 0U) {
         return false;
     }
 
-    *w = quaternion[0];
-    *x = quaternion[1];
-    *y = quaternion[2];
-    *z = quaternion[3];
+    uint16_t collected = 0;
+    uint16_t errors = 0;
+
+    while (collected < sample_count) {
+        if (!mpu_wait_data_ready() || !mpu_read_raw(accel, &temperature, gyro)) {
+            errors++;
+            if (errors > MPU_CALIBRATION_MAX_ERRORS) {
+                return false;
+            }
+            continue;
+        }
+
+        for (uint8_t axis = 0; axis < 3U; axis++) {
+            sum[axis] += (float) gyro[axis] / MPU_GYRO_LSB_PER_DPS;
+        }
+        collected++;
+    }
+
+    for (uint8_t axis = 0; axis < 3U; axis++) {
+        gyro_bias_dps[axis] = sum[axis] / (float) sample_count;
+    }
+
     return true;
 }
 
-bool mpu_get_gyro(float *x, float *y, float *z) {
-    if (!gyro_ready) {
+bool mpu_read(mpu_sample *out) {
+    int16_t accel[3];
+    int16_t gyro[3];
+    int16_t temperature;
+
+    if (!mpu_read_raw(accel, &temperature, gyro)) {
         return false;
     }
 
-    *x = gyro[0];
-    *y = gyro[1];
-    *z = gyro[2];
-    return true;
-}
-
-bool mpu_get_acceleration(float *x, float *y, float *z) {
-    if (!accel_ready) {
-        return false;
+    for (uint8_t axis = 0; axis < 3U; axis++) {
+        out->accel_g[axis] = (float) accel[axis] / MPU_ACCEL_LSB_PER_G;
+        out->gyro_dps[axis] = (float) gyro[axis] / MPU_GYRO_LSB_PER_DPS - gyro_bias_dps[axis];
     }
 
-    *x = accel[0];
-    *y = accel[1];
-    *z = accel[2];
-    return true;
-}
+    out->temperature_c = (float) temperature / MPU_TEMP_LSB_PER_C + MPU_TEMP_OFFSET_C;
 
-bool mpu_get_magnitude(float *x, float *y, float *z) {
-    if (!magnitude_ready) {
-        return false;
-    }
-
-    *x = magnitude[0];
-    *y = magnitude[1];
-    *z = magnitude[2];
     return true;
 }

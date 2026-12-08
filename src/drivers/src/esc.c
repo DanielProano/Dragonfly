@@ -20,31 +20,19 @@ void esc_disarm(void) {
     esc_stop_all();
 }
 
-void esc_set_throttle(dshot_channel_t channel, uint8_t percent) {
-    if (percent > 100U) {
-        percent = 100U;
+// Intended for very generic adjustments
+void esc_set_throttle(dshot_channel_t channel, uint32_t throttle) {
+    if (throttle > ESC_THROTTLE_MAX) {
+        throttle = ESC_THROTTLE_MAX;
     }
 
-    if (!esc_armed || percent == 0U) {
+    if (!esc_armed || throttle == 0U) {
         dshot_set_throttle(channel, 0U);
         return;
     }
 
-    uint16_t value = (uint16_t) (DSHOT_THROTTLE_MIN + ((uint32_t) percent * DSHOT_THROTTLE_RANGE) / 100U);
+    uint16_t value = (uint16_t) (DSHOT_THROTTLE_MIN + (throttle * DSHOT_THROTTLE_RANGE) / ESC_THROTTLE_MAX);
     dshot_set_throttle(channel, value);
-}
-
-void esc_set_output(dshot_channel_t channel, float fraction) {
-    if (!esc_armed || fraction <= 0.0f) {
-        dshot_set_throttle(channel, 0U);
-        return;
-    }
-
-    if (fraction > 1.0f) {
-        fraction = 1.0f;
-    }
-
-    dshot_set_throttle(channel, (uint16_t) (DSHOT_THROTTLE_MIN + fraction * (float) DSHOT_THROTTLE_RANGE));
 }
 
 void esc_stop_all(void) {

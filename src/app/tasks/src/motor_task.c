@@ -8,7 +8,6 @@
 #define MOTOR_FRAME_INTERVAL_MS     1U
 #define MOTOR_ARM_HOLD_MS           10000U
 #define MOTOR_COMMAND_TIMEOUT_MS    500U
-#define MOTOR_MAX_PERCENT           20U
 
 typedef enum {
     MOTOR_DISARMED,
@@ -54,8 +53,7 @@ bool motor_set_throttle(const motor_throttle_payload *payload) {
 
     if (accepted) {
         for (dshot_channel_t channel = DSHOT_CH1; channel < NUM_DSHOT_CHANNELS; channel++) {
-            uint8_t percent = payload->percent[channel];
-            motor_percent[channel] = (percent > MOTOR_MAX_PERCENT) ? MOTOR_MAX_PERCENT : percent;
+            motor_percent[channel] = payload->percent[channel];
         }
 
         motor_last_command_tick = scheduler_get_tick_count();
@@ -103,7 +101,7 @@ static void motor_update(void) {
         bool stale = (now - motor_last_command_tick) >= MOTOR_COMMAND_TIMEOUT_MS;
 
         for (dshot_channel_t channel = DSHOT_CH1; channel < NUM_DSHOT_CHANNELS; channel++) {
-            esc_set_throttle(channel, stale ? 0U : motor_percent[channel]);
+            esc_set_throttle(channel, stale ? 0U : motor_percent[channel] * (ESC_THROTTLE_MAX / 100U));
         }
     } else {
         esc_stop_all();

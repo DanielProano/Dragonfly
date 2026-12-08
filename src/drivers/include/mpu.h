@@ -2,12 +2,17 @@
 #define MPU_H
 
 #include <stdbool.h>
+#include <stdint.h>
+
+typedef struct {
+    float accel_g[3];
+    float gyro_dps[3];
+    float temperature_c;
+} mpu_sample;
 
 bool mpu_init(void);
-void mpu_poll(void);
-bool mpu_get_quaternion(float *w, float *x, float *y, float *z);
-bool mpu_get_gyro(float *x, float *y, float *z);
-bool mpu_get_acceleration(float *x, float *y, float *z);
-bool mpu_get_magnitude(float *x, float *y, float *z);
+bool mpu_read_who_am_i(uint8_t *id);
+bool mpu_calibrate_gyro(uint16_t sample_count);
+bool mpu_read(mpu_sample *out);
 
 #endif

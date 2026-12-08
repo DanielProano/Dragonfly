@@ -29,7 +29,6 @@ add_library(cubemx OBJECT
     ${CUBEMX_DIR}/Core/Src/usart.c
     ${CUBEMX_DIR}/Core/Src/stm32f4xx_it.c
     ${CUBEMX_DIR}/Core/Src/stm32f4xx_hal_msp.c
-    ${CUBEMX_DIR}/Core/Src/stm32f4xx_hal_timebase_tim.c
     ${CUBEMX_DIR}/Core/Src/system_stm32f4xx.c
 )
 

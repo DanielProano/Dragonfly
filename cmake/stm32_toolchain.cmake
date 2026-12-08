@@ -25,8 +25,8 @@ add_link_options(
     -mfloat-abi=hard
     -specs=nosys.specs
     -specs=nano.specs
-    -u _printf_float
     -Wl,--gc-sections
+    -Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=_malloc_r,--wrap=_calloc_r,--wrap=_realloc_r
 )
 
 # Turn off Cmake compiler check

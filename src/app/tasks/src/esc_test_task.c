@@ -28,7 +28,7 @@ void esc_test_task(void) {
     esc_arm();
 
     for (dshot_channel_t channel = DSHOT_CH1; channel < NUM_DSHOT_CHANNELS; channel++) {
-        esc_set_throttle(channel, ESC_TEST_THROTTLE_PERCENT);
+        esc_set_throttle(channel, ESC_TEST_THROTTLE_PERCENT * (ESC_THROTTLE_MAX / 100U));
     }
 
     for (;;) {

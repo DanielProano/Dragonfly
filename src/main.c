@@ -6,7 +6,6 @@
 #include "comms_task.h"
 #include "control_task.h"
 #include "crsf.h"
-#include "health_task.h"
 #include "imu_task.h"
 #include "comms.h"
 #include "board.h"
@@ -15,13 +14,11 @@
 #include "motor_task.h"
 
 int main(void) {
-    nvic_init();
     fpu_init();
     board_init();
 
     control_init();
     //crsf_init();
-    //health_init();
     imu_init();
     comms_init();
     //esc_test_init();
@@ -34,7 +31,6 @@ int main(void) {
     task_create(sensor_print_task, 1, "sensor_print");
     task_create(comms_task, 2, "comms");
     task_create(control_task, 3, "control");
-    //task_create(health_task, 1, "health");
 
     scheduler_start();
 

@@ -14,11 +14,17 @@
 #define CONTROL_NOMINAL_DT_S 0.004f
 #define CONTROL_MAX_DT_S 0.02f
 
+#define BOARD_ALIGN_ROLL_DEG 6.0f
+#define BOARD_ALIGN_PITCH_DEG 18.5f
+
 #define MAHONY_KP 0.5f
 #define MAHONY_KI 0.0f
 
 #define ESC_STARTUP_HOLD_MS 10000U
+#define CONTROL_LOOP_INTERVAL_MS 2U
 #define COMMAND_TIMEOUT_MS 500U
+#define IMU_STALE_MS 50U
+#define ARMED_IDLE_TIMEOUT_MS 10000U
 #define ARM_MAX_TILT_DEG 15.0f
 #define CRASH_TILT_DEG 60.0f
 
@@ -36,11 +42,10 @@
 #define MAX_YAW_RATE_DPS 90.0f
 
 #define MOTOR_IDLE 0.05f
-#define THROTTLE_MAX 0.75f
 #define INTEGRATOR_ENABLE_THROTTLE 0.15f
 
-static const uint8_t IMU_TO_BODY_AXIS[3] = { 0, 1, 2 };
-static const float IMU_TO_BODY_SIGN[3] = { 1.0f, -1.0f, -1.0f };
+static const uint8_t IMU_TO_BODY_AXIS[3] = { 1, 0, 2 };
+static const float IMU_TO_BODY_SIGN[3] = { 1.0f, -1.0f, 1.0f };
 
 static Mutex control_mutex;
 static mahony_t estimator;
@@ -51,6 +56,8 @@ static float command_pitch_deg;
 static float command_yaw_rate_dps;
 static float command_throttle;
 static uint32_t command_last_tick;
+static uint32_t armed_idle_since_tick;
+static bool rc_link_active;
 
 static float control_clamp(float value, float low, float high) {
     if (value < low) {
@@ -81,11 +88,28 @@ static void control_clear_command(void) {
     command_throttle = 0.0f;
 }
 
-static void control_imu_to_body(const mpu6050_sample *sample, float gyro_dps[3], float accel_g[3]) {
+static void control_align_board(float vector[3]) {
+    float cr = cosf(BOARD_ALIGN_ROLL_DEG * DEG_TO_RAD_F);
+    float sr = sinf(BOARD_ALIGN_ROLL_DEG * DEG_TO_RAD_F);
+    float cp = cosf(BOARD_ALIGN_PITCH_DEG * DEG_TO_RAD_F);
+    float sp = sinf(BOARD_ALIGN_PITCH_DEG * DEG_TO_RAD_F);
+    float x = vector[0];
+    float y = cr * vector[1] - sr * vector[2];
+    float z = sr * vector[1] + cr * vector[2];
+
+    vector[0] = cp * x + sp * z;
+    vector[1] = y;
+    vector[2] = -sp * x + cp * z;
+}
+
+static void control_imu_to_body(const mpu_sample *sample, float gyro_dps[3], float accel_g[3]) {
     for (int axis = 0; axis < 3; axis++) {
         gyro_dps[axis] = IMU_TO_BODY_SIGN[axis] * sample->gyro_dps[IMU_TO_BODY_AXIS[axis]];
         accel_g[axis] = IMU_TO_BODY_SIGN[axis] * sample->accel_g[IMU_TO_BODY_AXIS[axis]];
     }
+
+    control_align_board(gyro_dps);
+    control_align_board(accel_g);
 }
 
 static void control_cycle_counter_init(void) {
@@ -107,9 +131,21 @@ static float control_measure_dt(uint32_t *last_cycles) {
     return (dt > CONTROL_MAX_DT_S) ? CONTROL_MAX_DT_S : dt;
 }
 
+static uint32_t control_fraction_to_throttle(float fraction) {
+    if (!(fraction > 0.0f)) {
+        return 0U;
+    }
+
+    if (fraction > 1.0f) {
+        return ESC_THROTTLE_MAX;
+    }
+
+    return (uint32_t) (fraction * (float) ESC_THROTTLE_MAX);
+}
+
 static void control_set_all_motors(float fraction) {
     for (int motor = 0; motor < NUM_MOTORS; motor++) {
-        esc_set_output((dshot_channel_t) motor, fraction);
+        esc_set_throttle((dshot_channel_t) motor, control_fraction_to_throttle(fraction));
     }
 }
 
@@ -133,12 +169,12 @@ static void control_fly(
 
     attitude_output_t correction = attitude_update(
         true, roll_setpoint, pitch_setpoint, yaw_rate_setpoint, state, dt);
-    float collective = MOTOR_IDLE + throttle * (THROTTLE_MAX - MOTOR_IDLE);
+    float collective = MOTOR_IDLE + throttle * (1.0f - MOTOR_IDLE);
     motor_outputs_t outputs = motor_mix_compute(
         collective, correction.roll, correction.pitch, correction.yaw, MOTOR_IDLE);
 
     for (int motor = 0; motor < NUM_MOTORS; motor++) {
-        esc_set_output((dshot_channel_t) motor, outputs.motors[motor]);
+        esc_set_throttle((dshot_channel_t) motor, control_fraction_to_throttle(outputs.motors[motor]));
     }
 }
 
@@ -156,6 +192,8 @@ void control_init(void) {
     control_status.flight_state = FLIGHT_DISARMED;
     attitude_valid = false;
     command_last_tick = 0;
+    armed_idle_since_tick = 0;
+    rc_link_active = false;
     control_clear_command();
 }
 
@@ -172,7 +210,9 @@ bool control_arm(void) {
 
     if (allowed) {
         control_status.flight_state = FLIGHT_ARMED;
-        command_last_tick = now;
+        armed_idle_since_tick = now;
+        rc_link_active = false;
+        control_clear_command();
     }
 
     mutex_unlock(&control_mutex);
@@ -193,6 +233,7 @@ void control_set_rc(const rc_channels_payload *payload) {
     command_yaw_rate_dps = rc_to_bipolar(payload->channels[RC_CH_YAW]) * MAX_YAW_RATE_DPS;
     command_throttle = rc_to_throttle(payload->channels[RC_CH_THROTTLE]);
     command_last_tick = scheduler_get_tick_count();
+    rc_link_active = true;
     mutex_unlock(&control_mutex);
 }
 
@@ -204,57 +245,83 @@ control_status_t control_get_status(void) {
     return status;
 }
 
+static void control_update_estimate(
+    const mpu_sample *sample,
+    uint32_t *last_cycles,
+    bool *aligned,
+    attitude_state_t *state,
+    float *yaw_deg,
+    float *dt
+) {
+    float gyro_dps[3];
+    float accel_g[3];
+
+    *dt = control_measure_dt(last_cycles);
+
+    control_imu_to_body(sample, gyro_dps, accel_g);
+
+    if (!*aligned) {
+        mahony_align(&estimator, accel_g);
+        *aligned = true;
+    } else {
+        float gyro_rps[3] = {
+            gyro_dps[0] * DEG_TO_RAD_F,
+            gyro_dps[1] * DEG_TO_RAD_F,
+            gyro_dps[2] * DEG_TO_RAD_F,
+        };
+
+        mahony_update(&estimator, gyro_rps, accel_g, *dt);
+    }
+
+    state->gyro_roll_dps = gyro_dps[0];
+    state->gyro_pitch_dps = gyro_dps[1];
+    state->gyro_yaw_dps = gyro_dps[2];
+
+    mahony_get_euler_deg(&estimator, &state->roll_deg, &state->pitch_deg, yaw_deg);
+}
+
 void control_task(void) {
     uint32_t last_cycles = DWT->CYCCNT;
     bool aligned = false;
+    bool have_estimate = false;
+    uint32_t last_sample_count = 0;
+    uint32_t last_sample_tick = 0;
+    attitude_state_t state = { 0 };
+    float yaw_deg = 0.0f;
 
     for (;;) {
-        mpu6050_sample sample;
+        mpu_sample sample;
         uint32_t sample_count;
-        float gyro_dps[3];
-        float accel_g[3];
+        float dt = 0.0f;
+        bool fresh = false;
+        bool imu_ready = imu_get_latest(&sample, &sample_count);
 
-        if (!imu_wait_sample(&sample, &sample_count)) {
-            continue;
+        if (imu_ready && sample_count != last_sample_count) {
+            last_sample_count = sample_count;
+            last_sample_tick = scheduler_get_tick_count();
+            control_update_estimate(&sample, &last_cycles, &aligned, &state, &yaw_deg, &dt);
+            have_estimate = true;
+            fresh = true;
         }
-
-        float dt = control_measure_dt(&last_cycles);
-
-        control_imu_to_body(&sample, gyro_dps, accel_g);
-
-        if (!aligned) {
-            mahony_align(&estimator, accel_g);
-            aligned = true;
-        } else {
-            float gyro_rps[3] = {
-                gyro_dps[0] * DEG_TO_RAD_F,
-                gyro_dps[1] * DEG_TO_RAD_F,
-                gyro_dps[2] * DEG_TO_RAD_F,
-            };
-
-            mahony_update(&estimator, gyro_rps, accel_g, dt);
-        }
-
-        attitude_state_t state = {
-            .gyro_roll_dps = gyro_dps[0],
-            .gyro_pitch_dps = gyro_dps[1],
-            .gyro_yaw_dps = gyro_dps[2],
-        };
-        float yaw_deg;
-
-        mahony_get_euler_deg(&estimator, &state.roll_deg, &state.pitch_deg, &yaw_deg);
 
         mutex_lock(&control_mutex);
 
         uint32_t now = scheduler_get_tick_count();
-        bool link_ok = (now - command_last_tick) < COMMAND_TIMEOUT_MS;
+        bool imu_ok = imu_ready && have_estimate && (now - last_sample_tick) < IMU_STALE_MS;
+        bool link_ok = !rc_link_active || (now - command_last_tick) < COMMAND_TIMEOUT_MS;
         bool crashed = fabsf(state.roll_deg) > CRASH_TILT_DEG || fabsf(state.pitch_deg) > CRASH_TILT_DEG;
 
         if (!link_ok) {
             control_clear_command();
         }
 
-        if (!link_ok || crashed) {
+        if (command_throttle > 0.0f) {
+            armed_idle_since_tick = now;
+        }
+
+        bool idle_expired = (now - armed_idle_since_tick) >= ARMED_IDLE_TIMEOUT_MS;
+
+        if (!link_ok || !imu_ok || crashed || idle_expired) {
             control_status.flight_state = FLIGHT_DISARMED;
         }
 
@@ -268,18 +335,19 @@ void control_task(void) {
         control_status.pitch_deg = state.pitch_deg;
         control_status.yaw_deg = yaw_deg;
         control_status.throttle = throttle;
-        attitude_valid = true;
+        attitude_valid = imu_ok;
 
         mutex_unlock(&control_mutex);
 
-        if (armed) {
-            esc_arm();
-            control_fly(throttle, roll_setpoint, pitch_setpoint, yaw_rate_setpoint, &state, dt);
-        } else {
+        if (!armed) {
             esc_disarm();
             attitude_reset();
+        } else if (fresh) {
+            esc_arm();
+            control_fly(throttle, roll_setpoint, pitch_setpoint, yaw_rate_setpoint, &state, dt);
         }
 
         esc_send();
+        task_delay(CONTROL_LOOP_INTERVAL_MS);
     }
 }

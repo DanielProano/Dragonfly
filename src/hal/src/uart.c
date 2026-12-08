@@ -1,123 +1,189 @@
 #include "uart.h"
+#include "macros.h"
+#include "mutex.h"
 #include "semaphore.h"
-#include "Core/Inc/usart.h"
-#include <stddef.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <string.h>
+#include <usart.h>
 
-#define UART_RX_BUFFER_SIZE 256U
-#define UART_TX_BUFFER_SIZE 256U
+#define BUFFER_LEN 256
+
+typedef enum {
+    TX_BUFFER,
+    RX_BUFFER,
+} buffer_t;
 
 typedef struct {
-    UART_HandleTypeDef *handle;
+    uint8_t buffer[BUFFER_LEN];
+    uint32_t head;
+    Semaphore guard;
+} uart_buffer_t;
 
-    uint8_t rx_buffer[UART_RX_BUFFER_SIZE];
-    uint32_t rx_read_index;
-    Semaphore rx_ready;
-
-    uint8_t tx_buffer[UART_TX_BUFFER_SIZE];
-    Semaphore tx_done;
+typedef struct {
+    UART_HandleTypeDef *handler;
+    uart_buffer_t buffer_handler[2];
+    Mutex tx_lock;
+    Mutex rx_lock;
 } uart_t;
 
 static uart_t uarts[NUM_UARTS] = {
-    [UART_1] = { .handle = &huart1 },
-    [UART_2] = { .handle = &huart2 },
+    [UART_1] = { .handler = &huart1 },
+    [UART_2] = { .handler = &huart2 },
 };
 
-static uart_t *uart_from_handle(UART_HandleTypeDef *handle) {
-    for (uint32_t id = 0; id < NUM_UARTS; id++) {
-        if (uarts[id].handle == handle) {
-            return &uarts[id];
-        }
-    }
-
-    return NULL;
-}
-
 static uint32_t uart_rx_write_index(const uart_t *uart) {
-    uint32_t remaining = __HAL_DMA_GET_COUNTER(uart->handle->hdmarx);
-    return (UART_RX_BUFFER_SIZE - remaining) % UART_RX_BUFFER_SIZE;
+    uint32_t remaining = __HAL_DMA_GET_COUNTER(uart->handler->hdmarx);
+    return (BUFFER_LEN- remaining) % BUFFER_LEN;
 }
 
-static void uart_start_rx(uart_t *uart) {
-    uart->rx_read_index = 0;
-    HAL_UARTEx_ReceiveToIdle_DMA(uart->handle, uart->rx_buffer, UART_RX_BUFFER_SIZE);
-}
-
-void uart_init(uart_id_t id) {
+bool uart_init(uart_id_t id) {
     uart_t *uart = &uarts[id];
 
-    semaphore_init(&uart->rx_ready, 1);
-    semaphore_init(&uart->tx_done, 1);
-    semaphore_signal(&uart->tx_done);
+    semaphore_init(&uart->buffer_handler[RX_BUFFER].guard, 1);
+    semaphore_init(&uart->buffer_handler[TX_BUFFER].guard, 1);
 
-    uart_start_rx(uart);
+    // Setup TX Buffer so it can write into buffer
+    semaphore_signal(&uart->buffer_handler[TX_BUFFER].guard);
+
+    uart->buffer_handler[RX_BUFFER].head = 0;
+    memset(uart->buffer_handler[RX_BUFFER].buffer, 0, BUFFER_LEN);
+
+    uart->buffer_handler[TX_BUFFER].head = 0;
+    memset(uart->buffer_handler[TX_BUFFER].buffer, 0, BUFFER_LEN);
+
+    mutex_init(&uart->tx_lock);
+    mutex_init(&uart->rx_lock);
+
+    // Point DMA at RX buffer, which internally has a write index it keeeps track of
+    if (HAL_UARTEx_ReceiveToIdle_DMA(uart->handler, uart->buffer_handler[RX_BUFFER].buffer, BUFFER_LEN) != HAL_OK) {
+        return false;
+    }
+
+    return true;
 }
 
-void uart_write(uart_id_t id, const uint8_t *data, uint32_t length) {
+/* Write data from memory into uart buffers */
+bool uart_write(uart_id_t id, const uint8_t *data, uint32_t data_len) {
+    RETURN_IF_NULL(data, false);
+    RETURN_IF_EMPTY(data_len, false);
+
     uart_t *uart = &uarts[id];
 
-    while (length > 0) {
-        uint32_t chunk = (length < UART_TX_BUFFER_SIZE) ? length : UART_TX_BUFFER_SIZE;
+    mutex_lock(&uart->tx_lock);
 
-        semaphore_wait(&uart->tx_done);
+    while (data_len > 0) {
+        uint32_t chunk = data_len < BUFFER_LEN ? data_len : BUFFER_LEN;
 
-        memcpy(uart->tx_buffer, data, chunk);
+        semaphore_wait(&uart->buffer_handler[TX_BUFFER].guard);
 
-        if (HAL_UART_Transmit_DMA(uart->handle, uart->tx_buffer, (uint16_t) chunk) != HAL_OK) {
-            semaphore_signal(&uart->tx_done);
+        memcpy(uart->buffer_handler[TX_BUFFER].buffer, data, chunk);
+
+        if (HAL_UART_Transmit_DMA(uart->handler, uart->buffer_handler[TX_BUFFER].buffer, (uint16_t) chunk) != HAL_OK) {
+            semaphore_signal(&uart->buffer_handler[TX_BUFFER].guard);
+            mutex_unlock(&uart->tx_lock);
+            return false;
         }
 
+        data_len -= chunk;
         data += chunk;
-        length -= chunk;
     }
+
+    mutex_unlock(&uart->tx_lock);
+
+    return true;
 }
 
-void uart_read(uart_id_t id, uint8_t *data, uint32_t length) {
+/* Read data from uart buffers into memory */
+bool uart_read(uart_id_t id, uint8_t *data, uint32_t data_len) {
+    RETURN_IF_NULL(data, false);
+    RETURN_IF_EMPTY(data_len, false);
+
     uart_t *uart = &uarts[id];
+
+    mutex_lock(&uart->rx_lock);
     uint32_t received = 0;
 
-    while (received < length) {
-        if (uart->rx_read_index == uart_rx_write_index(uart)) {
-            semaphore_wait(&uart->rx_ready);
+    while (received < data_len) {
+        if (uart_rx_write_index(uart) == uart->buffer_handler[RX_BUFFER].head) {
+            semaphore_wait(&uart->buffer_handler[RX_BUFFER].guard);
             continue;
         }
 
-        data[received++] = uart->rx_buffer[uart->rx_read_index];
-        uart->rx_read_index = (uart->rx_read_index + 1) % UART_RX_BUFFER_SIZE;
+        data[received++] = uart->buffer_handler[RX_BUFFER].buffer[uart->buffer_handler[RX_BUFFER].head];
+        uart->buffer_handler[RX_BUFFER].head = (uart->buffer_handler[RX_BUFFER].head + 1) % BUFFER_LEN;
     }
+
+    mutex_unlock(&uart->rx_lock);
+
+    return true;
 }
 
-void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *handle, uint16_t size) {
-    uart_t *uart = uart_from_handle(handle);
-    (void) size;
-
-    if (uart != NULL) {
-        semaphore_signal(&uart->rx_ready);
+// Tx we send full length
+void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart) {
+    if (huart == NULL) {
+        return;
     }
-}
 
-void HAL_UART_TxCpltCallback(UART_HandleTypeDef *handle) {
-    uart_t *uart = uart_from_handle(handle);
-
-    if (uart != NULL) {
-        semaphore_signal(&uart->tx_done);
+    uart_t *uart = NULL;
+    for (int i = 0; i < NUM_UARTS; i++) {
+        if (huart == uarts[i].handler) {
+            uart = &uarts[i];
+            break;
+        }
     }
-}
-
-void HAL_UART_ErrorCallback(UART_HandleTypeDef *handle) {
-    uart_t *uart = uart_from_handle(handle);
 
     if (uart == NULL) {
         return;
     }
 
-    if (handle->RxState == HAL_UART_STATE_READY) {
-        uart_start_rx(uart);
+    semaphore_signal(&uart->buffer_handler[TX_BUFFER].guard);
+}
+
+// RX we don't know total length, so we use an EventCallback
+void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t size) {
+    if (huart == NULL) {
+        return;
+    }
+    (void) size;
+
+    uart_t *uart = NULL;
+    for (int i = 0; i < NUM_UARTS; i++) {
+        if (huart == uarts[i].handler) {
+            uart = &uarts[i];
+            break;
+        }
     }
 
-    if (handle->gState == HAL_UART_STATE_READY) {
-        semaphore_signal(&uart->tx_done);
+    if (uart == NULL) {
+        return;
     }
 
-    semaphore_signal(&uart->rx_ready);
+    semaphore_signal(&uart->buffer_handler[RX_BUFFER].guard);
+}
+
+// claude written
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart) {
+    uart_t *uart = NULL;
+    for (int i = 0; i < NUM_UARTS; i++) {
+        if (huart == uarts[i].handler) {
+            uart = &uarts[i];
+            break;
+        }
+    }
+
+    if (uart == NULL) {
+        return;
+    }
+
+    if (huart->RxState == HAL_UART_STATE_READY) {
+        uart->buffer_handler[RX_BUFFER].head = 0;
+        HAL_UARTEx_ReceiveToIdle_DMA(uart->handler, uart->buffer_handler[RX_BUFFER].buffer, BUFFER_LEN);
+    }
+
+    if (huart->gState == HAL_UART_STATE_READY) {
+        semaphore_signal(&uart->buffer_handler[TX_BUFFER].guard);
+    }
+
+    semaphore_signal(&uart->buffer_handler[RX_BUFFER].guard);
 }
