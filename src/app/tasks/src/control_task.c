@@ -143,9 +143,17 @@ static uint32_t control_fraction_to_throttle(float fraction) {
     return (uint32_t) (fraction * (float) ESC_THROTTLE_MAX);
 }
 
+static void control_set_motor(int motor, uint32_t throttle) {
+    esc_set_throttle((dshot_channel_t) motor, throttle);
+
+    mutex_lock(&control_mutex);
+    control_status.motor_throttle[motor] = throttle;
+    mutex_unlock(&control_mutex);
+}
+
 static void control_set_all_motors(float fraction) {
     for (int motor = 0; motor < NUM_MOTORS; motor++) {
-        esc_set_throttle((dshot_channel_t) motor, control_fraction_to_throttle(fraction));
+        control_set_motor(motor, control_fraction_to_throttle(fraction));
     }
 }
 
@@ -174,7 +182,7 @@ static void control_fly(
         collective, correction.roll, correction.pitch, correction.yaw, MOTOR_IDLE);
 
     for (int motor = 0; motor < NUM_MOTORS; motor++) {
-        esc_set_throttle((dshot_channel_t) motor, control_fraction_to_throttle(outputs.motors[motor]));
+        control_set_motor(motor, control_fraction_to_throttle(outputs.motors[motor]));
     }
 }
 
@@ -342,6 +350,10 @@ void control_task(void) {
         if (!armed) {
             esc_disarm();
             attitude_reset();
+
+            for (int motor = 0; motor < NUM_MOTORS; motor++) {
+                control_set_motor(motor, 0U);
+            }
         } else if (fresh) {
             esc_arm();
             control_fly(throttle, roll_setpoint, pitch_setpoint, yaw_rate_setpoint, &state, dt);

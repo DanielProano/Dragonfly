@@ -2,10 +2,10 @@
 #define MOTOR_MIX_H
 
 typedef enum {
-    MOTOR_FRONT_RIGHT,
     MOTOR_REAR_RIGHT,
-    MOTOR_REAR_LEFT,
+    MOTOR_FRONT_RIGHT,
     MOTOR_FRONT_LEFT,
+    MOTOR_REAR_LEFT,
     NUM_MOTORS
 } motor_position_t;
 

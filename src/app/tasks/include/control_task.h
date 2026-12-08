@@ -2,6 +2,7 @@
 #define CONTROL_TASK_H
 
 #include "protocol.h"
+#include "motor_mix.h"
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -11,6 +12,7 @@ typedef struct {
     float yaw_deg;
     float throttle;
     uint8_t flight_state;
+    uint32_t motor_throttle[NUM_MOTORS];
 } control_status_t;
 
 void control_init(void);

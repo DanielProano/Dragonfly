@@ -1,6 +1,7 @@
 #include "dshot.h"
 #include "stm32f4xx_ll_tim.h"
 #include "stm32f4xx_ll_dma.h"
+#include "stm32f4xx_ll_gpio.h"
 #include <stdbool.h>
 #include <stddef.h>
 
@@ -15,6 +16,7 @@
 #define DSHOT_FRAME_GAP     2U
 #define DSHOT_BURST_ROWS    (DSHOT_FRAME_BITS + DSHOT_FRAME_GAP)
 
+#define DSHOT_GPIO       GPIOB
 #define DSHOT_DMA        DMA1
 #define DSHOT_DMA_STREAM LL_DMA_STREAM_2
 
@@ -67,12 +69,20 @@ static void dshot_timer_init(void) {
     LL_TIM_ConfigDMABurst(TIM3, LL_TIM_DMABURST_BASEADDR_CCR1, LL_TIM_DMABURST_LENGTH_4TRANSFERS);
 }
 
+static void dshot_gpio_init(void) {
+    LL_GPIO_SetPinSpeed(DSHOT_GPIO, LL_GPIO_PIN_0, LL_GPIO_SPEED_FREQ_MEDIUM);
+    LL_GPIO_SetPinSpeed(DSHOT_GPIO, LL_GPIO_PIN_1, LL_GPIO_SPEED_FREQ_MEDIUM);
+    LL_GPIO_SetPinSpeed(DSHOT_GPIO, LL_GPIO_PIN_4, LL_GPIO_SPEED_FREQ_MEDIUM);
+    LL_GPIO_SetPinSpeed(DSHOT_GPIO, LL_GPIO_PIN_5, LL_GPIO_SPEED_FREQ_MEDIUM);
+}
+
 static void dshot_dma_init(void) {
     LL_DMA_SetPeriphAddress(DSHOT_DMA, DSHOT_DMA_STREAM, (uint32_t) &TIM3->DMAR);
     LL_DMA_SetMemoryAddress(DSHOT_DMA, DSHOT_DMA_STREAM, (uint32_t) dshot_burst_buffer);
 }
 
 void dshot_init(void) {
+    dshot_gpio_init();
     dshot_dma_init();
     dshot_timer_init();
 }
